@@ -49,6 +49,9 @@ model Question {
   /// matches the one ordering the UI actually asks for: most-voted first, then
   /// oldest-first as the tie-break.
   @@index([tenantId, eventId, voteCount, createdAt])
+
+  /// What a vote's foreign key references. See QuestionVote.question.
+  @@unique([tenantId, id])
 }
 
 /// One upvote, by one user, on one question.
@@ -57,7 +60,16 @@ model QuestionVote {
   userId     String
   tenantId   String
   createdAt  DateTime @default(dbgenerated("CURRENT_TIMESTAMP"))
-  question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  /// THE TENANT AND THE QUESTION, TOGETHER, as in Event's and Ticketing's schemas.
+  ///
+  /// Postgres runs a foreign-key check without row security. Referencing the id
+  /// alone, another tenant's question satisfied it: the vote went in, the count's
+  /// UPDATE found nothing under RLS and answered no_such_question, while an id that
+  /// exists nowhere failed the key and answered internal. The two answers told a
+  /// client which ids another tenant has (scripts/verify-live-fanout.mjs). Keyed on
+  /// the pair, another tenant's question and a missing one fail the same way.
+  question   Question @relation(fields: [tenantId, questionId], references: [tenantId, id], onDelete: Cascade)
 
   /// THE COMPOSITE PRIMARY KEY IS THE CONCURRENCY CONTROL.
   ///
