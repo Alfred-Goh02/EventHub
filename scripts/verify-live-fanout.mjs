@@ -22,12 +22,24 @@
 
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
+import pg from 'pg';
 import WebSocket from 'ws';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const AUTH = process.env['AUTH_URL'] ?? 'http://localhost:3001';
+
+/**
+ * Live's own runtime role, for the foreign-key checks below: the same connection the
+ * pods use, from the environment they inherit or the .env they read.
+ */
+const LIVE_ENV_FILE = join(ROOT, 'services', 'live', '.env');
+const LIVE_APP_URL =
+  process.env['APP_DATABASE_URL'] ??
+  (existsSync(LIVE_ENV_FILE) ? parseEnv(readFileSync(LIVE_ENV_FILE, 'utf8'))['APP_DATABASE_URL'] : undefined);
 
 const POD_A = 3104;
 const POD_B = 3114;
@@ -124,6 +136,26 @@ function connect(port, token) {
 }
 
 const settle = (ms = 600) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * One vote row inserted as Live's role, scoped to a tenant, in a transaction that
+ * always rolls back: what the database says, and nothing kept.
+ */
+async function tryVote(db, tenantId, questionId, userId) {
+  await db.query('BEGIN');
+  try {
+    await db.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+    const res = await db.query(
+      'INSERT INTO "QuestionVote" ("questionId", "userId", "tenantId") VALUES ($1, $2, $3)',
+      [questionId, userId, tenantId],
+    );
+    return { inserted: res.rowCount };
+  } catch (err) {
+    return { code: err.code, constraint: err.constraint };
+  } finally {
+    await db.query('ROLLBACK');
+  }
+}
 
 async function main() {
   const podA = await startPod(POD_A);
@@ -312,6 +344,73 @@ async function main() {
       intact === 1,
       `CONTROL: the same socket still posts, and accented text with an emoji (a surrogate PAIR) arrives intact (${intact} copy)`,
     );
+
+    // -----------------------------------------------------------------------
+    console.log('');
+    console.log("  another tenant's question and a question that exists nowhere get the same answer");
+    // -----------------------------------------------------------------------
+    /**
+     * The handler says a question in another tenant must look exactly like one that
+     * does not exist, because telling them apart confirms another tenant's row. It did
+     * not. The vote's foreign key named the question id alone, and a foreign-key check
+     * runs without row security, so another tenant's question satisfied it: the vote
+     * went in, the count's UPDATE found nothing under RLS, and the answer was
+     * no_such_question. An id that exists nowhere failed the foreign key instead
+     * (P2003), which nothing caught, so the answer was internal and a server error was
+     * logged. Two answers: the socket said which ids another tenant has.
+     */
+    const theirsBefore = c.of('question.created').length;
+    c.ws.send(
+      JSON.stringify({ t: 'question.create', eventId, body: `the other tenant's own question ${eventId}`, clientMsgId: randomUUID() }),
+    );
+    await settle(1200);
+    const foreignId = c.of('question.created')[theirsBefore]?.question?.id;
+    check(typeof foreignId === 'string', `CONTROL: the other tenant has a question of its own to aim at (${foreignId})`);
+    const missingId = `c${randomUUID().replaceAll('-', '').slice(0, 24)}`;
+
+    const logBefore = podA.log().length;
+    const errorsAtProbe = a.of('error').length;
+    a.ws.send(JSON.stringify({ t: 'question.upvote', eventId, questionId: foreignId }));
+    await settle(1200);
+    a.ws.send(JSON.stringify({ t: 'question.upvote', eventId, questionId: missingId }));
+    await settle(1200);
+    const [foreignAnswer, missingAnswer, ...extra] = a.of('error').slice(errorsAtProbe).map((e) => e.code);
+    check(
+      foreignAnswer === 'no_such_question' && missingAnswer === 'no_such_question' && extra.length === 0,
+      `an upvote of another tenant's question answers ${foreignAnswer}, and of one that exists nowhere ${missingAnswer}: ` +
+        'both must be no_such_question',
+    );
+    check(!podA.log().slice(logBefore).includes('handler failed'), 'and neither was logged as a server failure');
+
+    // -----------------------------------------------------------------------
+    console.log('');
+    console.log("  and the database refuses a vote that names another tenant's question");
+    // -----------------------------------------------------------------------
+    /**
+     * Error handling alone can make the two answers equal. The foreign key is what
+     * makes the reference impossible rather than rolled back afterwards: it names the
+     * tenant and the question together, as Event's and Ticketing's do, because a
+     * foreign-key check does not see row security. Asked as Live's own role, scoped to
+     * this tenant, in transactions that roll back.
+     */
+    if (!LIVE_APP_URL) {
+      fatal("no APP_DATABASE_URL for Live's role, in the environment or services/live/.env");
+      return;
+    }
+    const db = new pg.Client({ connectionString: LIVE_APP_URL });
+    await db.connect();
+    try {
+      const voter = `verify_fk_${Date.now()}`;
+      const own = await tryVote(db, TENANT, questionId, voter);
+      check(own.inserted === 1, `CONTROL: the same insert naming this tenant's own question is accepted (${JSON.stringify(own)})`);
+      const foreign = await tryVote(db, TENANT, foreignId, voter);
+      check(
+        foreign.code === '23503' && foreign.constraint === 'QuestionVote_tenantId_questionId_fkey',
+        `naming the other tenant's question is refused by the tenant-and-question foreign key (${JSON.stringify(foreign)})`,
+      );
+    } finally {
+      await db.end();
+    }
 
     for (const client of [a, b, c]) client.ws.close();
     await settle(200);

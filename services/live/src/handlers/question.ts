@@ -163,11 +163,16 @@ async function onUpvote(
         send(ws, { t: 'error', code: 'already_voted' });
         return;
       }
-      // P2025: the question does not exist, is not in the event named, or RLS
-      // hid it because it belongs to another tenant. Those are indistinguishable
-      // from here, and deliberately so — saying which would confirm the existence
-      // of another tenant's row.
-      if (err.code === 'P2025') {
+      // P2003: the vote's foreign key found no question in THIS tenant with that
+      // id, which covers one that exists nowhere and one in another tenant alike —
+      // the key names the tenant and the question together. P2025: the question is
+      // in this tenant but not in the event named.
+      //
+      // All three are one answer, deliberately: saying which would confirm the
+      // existence of another tenant's row. P2003 used to fall through to
+      // 'internal' while another tenant's id answered no_such_question, which is
+      // exactly that confirmation (scripts/verify-live-fanout.mjs).
+      if (err.code === 'P2003' || err.code === 'P2025') {
         send(ws, { t: 'error', code: 'no_such_question' });
         return;
       }

@@ -539,6 +539,15 @@ statement, on every table it reads as well as the one it writes, and restore it 
 the same file. `scripts/verify-migration-force-rls.mjs` now reads every migration in
 order and fails a write that meets a table under FORCE.
 
+Adding a foreign key is the same read. Postgres checks the existing rows with a query run
+as the migration's role, so under FORCE it sees none and finds no violations. Measured on
+Live's `20261201090000`, as the owner, with a vote planted whose tenant differed from its
+question's: under FORCE the key was added over the planted row; with FORCE lifted on the
+referencing table only, it refused the real votes, whose questions were hidden; lifted on
+both, it refused the plant. Lift FORCE on both tables around an `ADD ... FOREIGN KEY` on a
+table that holds rows. The verifier above does not read foreign keys yet; no earlier
+migration added one to a table that already had rows.
+
 ## Prisma does not run a migration file in a transaction
 
 It sends the statements one at a time. Measured on community's `20260925000000` with
